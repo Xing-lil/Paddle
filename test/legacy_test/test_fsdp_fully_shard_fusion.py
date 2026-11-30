@@ -1127,6 +1127,50 @@ class TestClipParamsGrads(unittest.TestCase):
         np.testing.assert_array_equal(buf.numpy(), [0, 2, 4, 6, 4, 5, 6, 7])
 
 
+class TestOffloadedStateViews(unittest.TestCase):
+    """Offloaded (pinned) optimizer states must be sliced in place.
+
+    ``_create_sharded_weight`` / ``_whole_state_sharded_weight`` hand a
+    view of the accumulator to the checkpoint saver. If that view is copied
+    to the device instead, a load writes into a throwaway GPU copy and the
+    optimizer state is silently dropped, so check the writes land in the
+    original pinned buffer.
+    """
+
+    def _pinned(self):
+        if not paddle.device.is_compiled_with_cuda():
+            self.skipTest("pinned memory needs CUDA")
+        t = paddle.zeros([8], dtype="float32").pin_memory()
+        self.assertEqual(t.place, paddle.CUDAPinnedPlace())
+        return t
+
+    def test_create_sharded_weight_slices_in_place(self):
+        tensor = self._pinned()
+        sw = fsf.FullyShardFusion._create_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "buf",
+            tensor,
+            (2, 6, None, [4], [8], [0]),
+        )
+        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
+        sw.local_tensor.copy_(paddle.full([4], 7.0), False)
+        np.testing.assert_array_equal(
+            tensor.numpy(), [0, 0, 7, 7, 7, 7, 0, 0]
+        )
+
+    def test_whole_state_sharded_weight_views_in_place(self):
+        tensor = self._pinned()
+        sw = fsf.FullyShardFusion._whole_state_sharded_weight(
+            object.__new__(fsf.FullyShardFusion),
+            "buf",
+            tensor,
+            (None, [2, 4], [2, 4], [0, 0], None),
+        )
+        self.assertEqual(sw.local_tensor.place, paddle.CUDAPinnedPlace())
+        sw.local_tensor.copy_(paddle.full([2, 4], 3.0), False)
+        np.testing.assert_array_equal(tensor.numpy(), [3.0] * 8)
+
+
 class _FakeGroup:
     def __init__(self, nranks):
         self.nranks = nranks
